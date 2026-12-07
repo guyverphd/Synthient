@@ -318,31 +318,35 @@ juce::var Song::toolAddAudioClip (const juce::var& input)
     const auto start = beatToTime (startBeat);
     const double sourceBpm = input.getProperty ("source_bpm", 0.0);
     const bool loop = input.getProperty ("loop", false);
+    const double fileBeats = audio.getLength() * sourceBpm / 60.0;
 
-    te::TimePosition end;
+    double endBeat;
     if (input.hasProperty ("length_beats"))
-        end = beatToTime (startBeat + (double) input["length_beats"]);
+        endBeat = startBeat + (double) input["length_beats"];
+    else if (sourceBpm > 0)
+        endBeat = startBeat + fileBeats;
     else
-        end = start + te::TimeDuration::fromSeconds (audio.getLength());
+        endBeat = edit->tempoSequence.toBeats (start + te::TimeDuration::fromSeconds (audio.getLength())).inBeats();
 
-    auto clip = track->insertWaveClip (f.getFileNameWithoutExtension(), f, { { start, end }, {} }, false);
+    auto clip = track->insertWaveClip (f.getFileNameWithoutExtension(), f, { { start, beatToTime (endBeat) }, {} }, false);
     if (clip == nullptr)
         return fail ("Could not insert clip");
 
     // Read the source file directly; waiting on a generated proxy stalls offline renders.
     clip->setUsesProxy (false);
+    // Marks clips whose ends are deliberate (split, trimmed and copied pieces inherit it), so
+    // set_tempo never refits them to the whole file.
+    clip->state.setProperty ("synthientPlaced", true, nullptr);
     // Absolute path: stays valid after Save As to another folder and after crash recovery.
     clip->getSourceFileReference().setToFile (f, te::SourceFileReference::PathStyle::alwaysAbsolute, false);
 
     if (sourceBpm > 0)
     {
         // Follow the song tempo, and loop over the file's length in beats.
-        clip->setAutoTempo (true);
+        followTempo (*clip, sourceBpm);
         if (loop)
-        {
-            const double fileBeats = audio.getLength() * sourceBpm / 60.0;
             clip->setLoopRangeBeats ({ te::BeatPosition(), te::BeatDuration::fromBeats (fileBeats) });
-        }
+        clip->setPosition (te::ClipPosition { { start, beatToTime (endBeat) }, {} });
     }
 
     if (input.hasProperty ("gain_db"))
@@ -377,17 +381,174 @@ juce::var Song::describeAudioClips (te::AudioTrack& track)
         if (auto w = dynamic_cast<te::WaveAudioClip*> (c))
         {
             auto range = w->getEditTimeRange();
-            clips.add (makeObject ({ { "clip", index },
-                                     { "name", w->getName() },
-                                     { "file", w->getOriginalFile().getFullPathName() },
-                                     { "start_beat", edit->tempoSequence.toBeats (range.getStart()).inBeats() },
-                                     { "end_beat", edit->tempoSequence.toBeats (range.getEnd()).inBeats() },
-                                     { "looping", w->isLooping() } }));
+            auto o = makeObject ({ { "clip", index },
+                                   { "name", w->getName() },
+                                   { "file", w->getOriginalFile().getFullPathName() },
+                                   { "start_beat", edit->tempoSequence.toBeats (range.getStart()).inBeats() },
+                                   { "end_beat", edit->tempoSequence.toBeats (range.getEnd()).inBeats() },
+                                   { "looping", w->isLooping() },
+                                   { "follows_tempo", w->getAutoTempo() },
+                                   // For drawing: where the clip starts inside the file, and the file's length, in song beats.
+                                   { "offset_beats", w->getOffsetInBeats().inBeats() },
+                                   { "source_beats", audioSourceBeats (*w) } });
+            if (w->isLooping())
+            {
+                o.getDynamicObject()->setProperty ("loop_start_beat", w->getLoopStartBeats().inBeats());
+                o.getDynamicObject()->setProperty ("loop_length_beats", w->getLoopLengthBeats().inBeats());
+            }
+            clips.add (o);
         }
         ++index;
     }
 
     return clips;
+}
+
+//==============================================================================
+// Audio clip helpers: tempo follow, and the bar edits (move, trim, clear, duplicate)
+
+double Song::audioSourceBeats (te::WaveAudioClip& clip)
+{
+    if (clip.getAutoTempo() && clip.getLoopInfo().getNumBeats() > 0)
+        return clip.getLoopInfo().getNumBeats();
+
+    const auto start = clip.getPosition().getStart() - clip.getPosition().getOffset();
+    return edit->tempoSequence.toBeats (start + te::TimeDuration::fromSeconds (clip.getSourceLength().inSeconds())).inBeats()
+           - edit->tempoSequence.toBeats (start).inBeats();
+}
+
+void Song::followTempo (te::WaveAudioClip& clip, double sourceBpm)
+{
+    clip.setTimeStretchMode (te::TimeStretcher::checkModeIsAvailable (te::TimeStretcher::soundtouchBetter));
+    clip.getLoopInfo().setBpm (sourceBpm, clip.getAudioFile().getInfo());
+    clip.setAutoTempo (true);
+}
+
+te::WaveAudioClip* Song::getAudioClip (te::AudioTrack& track, int index)
+{
+    return dynamic_cast<te::WaveAudioClip*> (track.getClips()[index]);
+}
+
+void Song::placeAudio (te::Clip& clip, double from, double to, double offsetBeats)
+{
+    const auto start = beatToTime (from);
+    clip.setPosition (te::ClipPosition { { start, beatToTime (to) }, beatToTime (from + offsetBeats) - start });
+}
+
+int Song::clearAudio (te::AudioTrack& track, double from, double to)
+{
+    juce::Array<te::WaveAudioClip*> hit;
+    for (auto c : track.getClips())
+        if (auto w = dynamic_cast<te::WaveAudioClip*> (c))
+            if (w->getStartBeat().inBeats() < to && w->getEndBeat().inBeats() > from)
+                hit.add (w);
+
+    for (auto w : hit)
+    {
+        const double s = w->getStartBeat().inBeats(), e = w->getEndBeat().inBeats(), off = w->getOffsetInBeats().inBeats();
+
+        if (s >= from && e <= to)
+        {
+            w->removeFromParent();
+        }
+        else if (s < from && e > to)
+        {
+            // The range is inside the clip: keep the head here and a copy for the tail.
+            if (auto tail = te::duplicateClip (*w))
+                placeAudio (*tail, to, e, off + (to - s));
+            placeAudio (*w, s, from, off);
+        }
+        else if (s < from)
+        {
+            placeAudio (*w, s, from, off);
+        }
+        else
+        {
+            placeAudio (*w, to, e, off + (to - s));
+        }
+    }
+
+    return hit.size();
+}
+
+int Song::copyAudio (te::AudioTrack& track, double srcStart, double srcEnd, double shift, bool merge)
+{
+    struct Piece { juce::ReferenceCountedObjectPtr<te::WaveAudioClip> clip; double from, to, offset; };
+    std::vector<Piece> pieces;
+
+    for (auto c : track.getClips())
+        if (auto w = dynamic_cast<te::WaveAudioClip*> (c))
+        {
+            const double s = w->getStartBeat().inBeats(), e = w->getEndBeat().inBeats();
+            if (s < srcEnd && e > srcStart)
+            {
+                const double from = juce::jmax (s, srcStart), to = juce::jmin (e, srcEnd);
+                pieces.push_back ({ w, from, to, w->getOffsetInBeats().inBeats() + (from - s) });
+            }
+        }
+
+    if (pieces.empty())
+        return 0;
+
+    const bool overlapsSource = srcStart + shift < srcEnd && srcEnd + shift > srcStart;
+    if (! merge && ! overlapsSource)
+        clearAudio (track, srcStart + shift, srcEnd + shift);
+
+    for (auto& p : pieces)
+        if (auto dup = te::duplicateClip (*p.clip))
+            placeAudio (*dup, p.from + shift, p.to + shift, p.offset);
+
+    return (int) pieces.size();
+}
+
+juce::var Song::moveAudioClip (te::AudioTrack& track, const juce::var& input)
+{
+    auto clip = getAudioClip (track, (int) input["clip"]);
+    if (clip == nullptr)
+        return fail ("No audio clip at that index (see audioClips in get_song)");
+
+    const double s = clip->getStartBeat().inBeats(), length = clip->getEndBeat().inBeats() - s;
+    const double off = clip->getOffsetInBeats().inBeats();
+    const double dest = ((int) input["dest_bar"] - 1) * (double) beatsPerBar;
+    if (dest < 0 || dest + length > getSongBeats() + 1.0e-6)
+        return fail ("Destination is outside the song; extend it with set_song_length first");
+
+    te::Clip* target = clip;
+    if ((bool) input.getProperty ("copy", false))
+    {
+        auto dup = te::duplicateClip (*clip);
+        if (dup == nullptr)
+            return fail ("Could not duplicate clip");
+        target = dup.get();
+    }
+
+    placeAudio (*target, dest, dest + length, off);
+    return ok ({ { "clip", track.getClips().indexOf (target) }, { "start_bar", (int) (dest / beatsPerBar) + 1 } });
+}
+
+juce::var Song::resizeAudioClip (te::AudioTrack& track, const juce::var& input)
+{
+    auto clip = getAudioClip (track, (int) input["clip"]);
+    if (clip == nullptr)
+        return fail ("No audio clip at that index (see audioClips in get_song)");
+
+    const double s = clip->getStartBeat().inBeats(), e = clip->getEndBeat().inBeats();
+    const double off = clip->getOffsetInBeats().inBeats();
+    double from = input.hasProperty ("start_beat") ? (double) input["start_beat"]
+                : input.hasProperty ("start_bar")  ? ((int) input["start_bar"] - 1) * (double) beatsPerBar : s;
+    double to = input.hasProperty ("end_beat") ? (double) input["end_beat"]
+              : input.hasProperty ("end_bar")  ? ((int) input["end_bar"] - 1) * (double) beatsPerBar : e;
+
+    // The audio stays where it is in the song: a new start moves the offset into the file.
+    from = juce::jmax (from, s - off);
+    if (! clip->isLooping())
+        to = juce::jmin (to, s - off + audioSourceBeats (*clip));
+
+    if (from < 0 || to <= from || to > getSongBeats() + 1.0e-6)
+        return fail ("Invalid range");
+
+    placeAudio (*clip, from, to, off + (from - s));
+    return ok();
 }
 
 //==============================================================================
@@ -432,7 +593,7 @@ juce::var Song::toolCopyBars (const juce::var& input)
     if (destEnd > getSongBeats())
         return fail ("Destination runs past the song end; call set_song_length first");
 
-    int copied = 0;
+    int copied = 0, audioCopied = 0;
     for (int ti : trackListFrom (input))
     {
         auto track = getTracks()[ti];
@@ -454,9 +615,13 @@ juce::var Song::toolCopyBars (const juce::var& input)
 
         writeTrackNotes (*clip, toAdd, false);
         copied += toAdd.size();
+
+        // Audio clips in the range are copied too (not on locked tracks or into locked bars).
+        if (! isTrackLocked (*track) && ! rangeTouchesLock (*track, destStart, destEnd))
+            audioCopied += copyAudio (*track, srcStart, srcEnd, offset, (bool) input.getProperty ("merge", false));
     }
 
-    return ok ({ { "notes_copied", copied } });
+    return ok ({ { "notes_copied", copied }, { "audio_clips_copied", audioCopied } });
 }
 
 juce::var Song::toolClearBars (const juce::var& input)
@@ -465,12 +630,19 @@ juce::var Song::toolClearBars (const juce::var& input)
     if (from < 1 || to <= from)
         return fail ("Need from_bar >= 1 and to_bar > from_bar (exclusive end)");
 
-    int removed = 0;
+    int removed = 0, audioCleared = 0;
     for (int ti : trackListFrom (input))
+    {
         removed += (int) toolRemoveNotes (makeObject ({ { "track", ti }, { "start_beat", (from - 1) * 4.0 },
                                                          { "end_beat", (to - 1) * 4.0 } }))["removed"];
 
-    return ok ({ { "removed", removed } });
+        // Cut audio clips out of the range too (not on locked tracks or locked bars).
+        if (auto track = getTracks()[ti])
+            if (! isTrackLocked (*track) && ! rangeTouchesLock (*track, (from - 1) * 4.0, (to - 1) * 4.0))
+                audioCleared += clearAudio (*track, (from - 1) * 4.0, (to - 1) * 4.0);
+    }
+
+    return ok ({ { "removed", removed }, { "audio_clips_cut", audioCleared } });
 }
 
 //==============================================================================
@@ -745,4 +917,62 @@ juce::var Song::describeSamplerSounds (te::AudioTrack& track)
                                       { "min_key", s->getMinKey (i) }, { "max_key", s->getMaxKey (i) } }));
 
     return sounds;
+}
+
+juce::var Song::toolSplitClip (const juce::var& input)
+{
+    auto track = getTrack (input);
+    if (track == nullptr)
+        return fail ("No such track");
+
+    auto clip = getAudioClip (*track, (int) input["clip"]);
+    if (clip == nullptr)
+        return fail ("No audio clip at that index (see audioClips in get_song); split_clip works on audio clips");
+
+    const double s = clip->getStartBeat().inBeats(), e = clip->getEndBeat().inBeats();
+    const auto file = clip->getOriginalFile();
+
+    // Cut points: at_beats (song beats), or every every_bars bars from the clip start.
+    juce::Array<double> cuts;
+    const double every = input.getProperty ("every_bars", 0.0);
+    if (auto* arr = input["at_beats"].getArray())
+        for (auto& v : *arr)
+            cuts.addIfNotAlreadyThere ((double) v);
+    else if (every > 0)
+        for (double b = s + every * beatsPerBar; b < e - 1.0e-6; b += every * beatsPerBar)
+            cuts.add (b);
+    else
+        return fail ("Give at_beats (song beats to cut at) or every_bars");
+
+    cuts.sort();
+    juce::Array<juce::var> used;
+    te::WaveAudioClip* rest = clip;
+    for (auto cut : cuts)
+    {
+        const double rs = rest->getStartBeat().inBeats(), re = rest->getEndBeat().inBeats();
+        if (cut <= rs + 1.0e-6 || cut >= re - 1.0e-6)
+            continue;
+
+        const double off = rest->getOffsetInBeats().inBeats();
+        auto tail = te::duplicateClip (*rest);
+        auto tailWave = dynamic_cast<te::WaveAudioClip*> (tail.get());
+        if (tailWave == nullptr)
+            return fail ("Could not split the clip");
+        placeAudio (*tailWave, cut, re, off + (cut - rs));
+        placeAudio (*rest, rs, cut, off);
+        rest = tailWave;
+        used.add (cut);
+    }
+
+    if (used.isEmpty())
+        return fail ("No cut point falls inside the clip (beats " + juce::String (s) + " to " + juce::String (e) + ")");
+
+    juce::Array<juce::var> pieces;
+    for (auto c : track->getClips())
+        if (auto w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && w->getOriginalFile() == file
+                                                            && w->getStartBeat().inBeats() >= s - 1.0e-6 && w->getEndBeat().inBeats() <= e + 1.0e-6)
+            pieces.add (makeObject ({ { "clip", track->getClips().indexOf (c) }, { "start_beat", w->getStartBeat().inBeats() },
+                                      { "end_beat", w->getEndBeat().inBeats() } }));
+
+    return ok ({ { "cuts", used }, { "pieces", pieces } });
 }

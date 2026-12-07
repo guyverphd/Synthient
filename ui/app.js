@@ -8,7 +8,7 @@ const native = Object.fromEntries(
     "openDeviceWindow", "scanPlugins", "audioSettings", "chooseSample",
     "newSong", "openSong", "saveSong", "saveSongQuietly", "exportWav", "exportWavTo",
     "analyzeAudio", "scanSampleFolder", "getSampleIndex", "readMemory", "writeMemory",
-    "exportAudio", "exportStems", "exportMidi", "defaultExportPath", "importMedia", "getRecovery", "recover", "getTransport", "notifyDone", "getInstrumentIndex", "separateStems", "getSynthPatchIndex", "getLibraryPath", "scanPluginsNow", "logEvent", "previewNotes", "openInstrumentsFolder", "rescanUserInstruments", "getMidiClipIndex", "getCrashReport", "makeCrashReport", "openIssue", "bridgeReady", "bridgeReply",
+    "exportAudio", "exportStems", "exportMidi", "defaultExportPath", "importMedia", "getRecovery", "recover", "getTransport", "notifyDone", "getInstrumentIndex", "separateStems", "getSynthPatchIndex", "getLibraryPath", "scanPluginsNow", "logEvent", "previewNotes", "openInstrumentsFolder", "rescanUserInstruments", "getMidiClipIndex", "getCrashReport", "makeCrashReport", "openIssue", "bridgeReady", "bridgeReply", "audioPeaks",
   ].map((n) => [n, getNativeFunction(n)])
 );
 
@@ -192,7 +192,52 @@ function selectTrack(i) {
 let clipDrag = null; // { track, clip, mode: move|start|end, copy, ghost: {start, end} }
 
 function clipAt(trackIndex, beat) {
-  return state.tracks[trackIndex]?.clips?.find((c) => beat >= c.start_beat && beat < c.end_beat);
+  const t = state.tracks[trackIndex];
+  const midi = t?.clips?.find((c) => beat >= c.start_beat && beat < c.end_beat);
+  if (midi) return midi;
+  // Audio clips: the topmost (last added) one under the pointer. audio=true tells the clip tools.
+  const audio = [...(t?.audioClips ?? [])].reverse().find((c) => beat >= c.start_beat && beat < c.end_beat);
+  return audio ? { ...audio, audio: true } : undefined;
+}
+
+// Waveforms for audio clips, loaded once per file: { perSecond, peaks: Uint8Array } or "loading"/"failed".
+const peakCache = new Map();
+function peaksFor(file) {
+  const cached = peakCache.get(file);
+  if (cached) return typeof cached === "object" ? cached : null;
+  peakCache.set(file, "loading");
+  native.audioPeaks(file).then((r) => {
+    if (!r?.ok) return peakCache.set(file, "failed");
+    const bin = atob(r.value.peaks);
+    const peaks = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) peaks[i] = bin.charCodeAt(i);
+    peakCache.set(file, { perSecond: r.value.per_second, peaks });
+    drawLanes();
+  }).catch(() => peakCache.set(file, "failed"));
+  return null;
+}
+
+// Draws a clip's waveform between x0 and x1: song beat -> position in the file, following
+// trims (offset), tempo stretch (source_beats) and loops.
+function drawWaveform(g, c, x0, x1, top, height, beatAtX) {
+  const wf = peaksFor(c.file);
+  if (!wf || !(c.source_beats > 0)) return;
+  const n = wf.peaks.length, mid = top + height / 2;
+  const srcIndex = (beat) => {
+    let pos = beat - c.start_beat + c.offset_beats;
+    if (c.looping && c.loop_length_beats > 0) pos = c.loop_start_beat + (((pos - c.loop_start_beat) % c.loop_length_beats) + c.loop_length_beats) % c.loop_length_beats;
+    return (pos / c.source_beats) * n;
+  };
+  g.beginPath();
+  for (let px = Math.floor(x0); px < x1; px++) {
+    const a = Math.floor(srcIndex(beatAtX(px))), b = Math.max(a + 1, Math.floor(srcIndex(beatAtX(px + 1))));
+    let m = 0;
+    for (let i = Math.max(0, a); i < Math.min(n, b); i++) if (wf.peaks[i] > m) m = wf.peaks[i];
+    if (!m) continue;
+    const half = (m / 255) * (height / 2);
+    g.rect(px, mid - half, 1, Math.max(1, half * 2));
+  }
+  g.fill();
 }
 
 function attachLaneMouse(canvas, trackIndex) {
@@ -203,7 +248,8 @@ function attachLaneMouse(canvas, trackIndex) {
     e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const c = clipAt(trackIndex, ((e.clientX - rect.left) / rect.width) * songBeats());
-    if (c && confirm(`Delete clip at bars ${c.start_beat / 4 + 1}–${c.end_beat / 4}?`)) await tool("delete_clip", { track: trackIndex, clip: c.clip });
+    if (c && confirm(`Delete ${c.audio ? "audio clip \"" + c.name + "\"" : "clip"} at bars ${c.start_beat / 4 + 1}–${Math.round((c.end_beat / 4) * 100) / 100 + 1}?`))
+      await tool("delete_clip", { track: trackIndex, clip: c.clip, audio: !!c.audio });
   });
   canvas.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
@@ -216,7 +262,7 @@ function attachLaneMouse(canvas, trackIndex) {
     if (c && y <= 10) {
       const px = (beat) => r.left + (beat / songBeats()) * r.width;
       const mode = e.clientX - px(c.start_beat) < 6 ? "start" : px(c.end_beat) - e.clientX < 6 ? "end" : "move";
-      clipDrag = { track: trackIndex, clip: c.clip, mode, copy: e.ctrlKey || e.altKey, ghost: { start: c.start_beat, end: c.end_beat } };
+      clipDrag = { track: trackIndex, clip: c.clip, audio: !!c.audio, mode, copy: e.ctrlKey || e.altKey, ghost: { start: c.start_beat, end: c.end_beat } };
       const origin = b;
       const move = (ev) => {
         const delta = Math.round((beatAt(ev) - origin) / 4) * 4;
@@ -237,8 +283,13 @@ function attachLaneMouse(canvas, trackIndex) {
         const d = clipDrag;
         clipDrag = null;
         const g = d.ghost;
-        if (mode === "move" && g.start !== c.start_beat) await tool("move_clip", { track: trackIndex, clip: c.clip, dest_bar: g.start / 4 + 1, copy: d.copy });
-        else if (mode !== "move" && (g.start !== c.start_beat || g.end !== c.end_beat)) await tool("resize_clip", { track: trackIndex, clip: c.clip, start_bar: g.start / 4 + 1, end_bar: g.end / 4 + 1 });
+        const audio = !!c.audio;
+        if (mode === "move" && g.start !== c.start_beat) await tool("move_clip", { track: trackIndex, clip: c.clip, audio, dest_bar: g.start / 4 + 1, copy: d.copy });
+        else if (mode !== "move" && (g.start !== c.start_beat || g.end !== c.end_beat)) {
+          // Only send the edge that moved: audio clips can end mid-bar, so keep the other edge exact.
+          const edges = mode === "start" ? { start_bar: g.start / 4 + 1 } : { end_bar: g.end / 4 + 1 };
+          await tool("resize_clip", { track: trackIndex, clip: c.clip, audio, ...edges });
+        }
         else drawLanes();
       };
       window.addEventListener("mousemove", move);
@@ -366,7 +417,7 @@ function drawLane(canvas, track) {
 
   const CLIP_HEAD = 8;
   for (const c of track.clips ?? []) {
-    const dragging = clipDrag && clipDrag.track === track.index && clipDrag.clip === c.clip && !clipDrag.copy;
+    const dragging = clipDrag && clipDrag.track === track.index && !clipDrag.audio && clipDrag.clip === c.clip && !clipDrag.copy;
     const x0 = x(c.start_beat), x1 = x(Math.min(c.end_beat, beats));
     g.fillStyle = track.colour;
     g.globalAlpha = dragging ? 0.05 : 0.1;
@@ -383,12 +434,15 @@ function drawLane(canvas, track) {
   }
 
   for (const c of track.audioClips ?? []) {
+    const dragging = clipDrag && clipDrag.track === track.index && clipDrag.audio && clipDrag.clip === c.clip && !clipDrag.copy;
     const x0 = x(c.start_beat), x1 = x(Math.min(c.end_beat, beats));
     g.fillStyle = track.colour;
-    g.globalAlpha = 0.22;
+    g.globalAlpha = dragging ? 0.08 : 0.22;
     g.fillRect(x0, 1, x1 - x0, h - 2);
-    g.globalAlpha = 0.9;
-    g.fillRect(x0, 1, x1 - x0, 2);
+    g.globalAlpha = dragging ? 0.25 : 0.55;
+    g.fillRect(x0, 1, x1 - x0, CLIP_HEAD);
+    g.globalAlpha = dragging ? 0.25 : 0.85;
+    drawWaveform(g, c, x0, x1, CLIP_HEAD + 2, h - CLIP_HEAD - 4, (px) => (px / w) * beats);
     g.globalAlpha = 1;
     g.fillStyle = "#e4e7ee";
     g.font = "10px Segoe UI";
@@ -1006,6 +1060,7 @@ function describeToolCall(use, result) {
     case "apply_preset": return `🎛 ${trackName(i.track)} → preset "${result.preset}"`;
     case "list_presets": return `· Browsed ${result.presets.length} presets`;
     case "add_clip": return `▭ New clip on ${trackName(i.track)}, bars ${i.start_bar}–${i.end_bar - 1}`;
+    case "split_clip": return `✂ Split ${trackName(i.track)} audio clip`;
     case "move_clip": return `▭ ${i.copy ? "Copied" : "Moved"} ${trackName(i.track)} clip to bar ${i.dest_bar}`;
     case "resize_clip": return `▭ Resized ${trackName(i.track)} clip`;
     case "delete_clip": return `▭ Deleted ${trackName(i.track)} clip`;

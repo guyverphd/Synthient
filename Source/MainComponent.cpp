@@ -356,6 +356,45 @@ WebBrowserComponent::Options MainComponent::createBrowserOptions()
             done (result (song->load (File (args[0].toString()))));
         })
 
+        // Waveform for audio clips: the loudest sample per 1/100 s across channels, 0..255.
+        // Read on a background thread; the UI caches the result per file.
+        .withNativeFunction ("audioPeaks", [this] (Args args, Completion done)
+        {
+            const File f (args.size() > 0 ? args[0].toString() : String());
+            auto* formats = &engine->getAudioFileFormatManager().readFormatManager;
+            std::thread ([f, formats, done]
+            {
+                var peaks;
+                String error;
+                if (std::unique_ptr<AudioFormatReader> reader { formats->createReaderFor (f) })
+                {
+                    constexpr int perSecond = 100;
+                    const auto block = jmax ((int64) 1, (int64) (reader->sampleRate / perSecond));
+                    const auto count = (int) jmin ((int64) 200000, (reader->lengthInSamples + block - 1) / block);
+                    MemoryBlock data ((size_t) count);
+                    auto* out = static_cast<uint8*> (data.getData());
+                    for (int i = 0; i < count; ++i)
+                    {
+                        Range<float> range[2];
+                        reader->readMaxLevels (i * block, block, range, jmin (2, (int) reader->numChannels));
+                        float m = 0;
+                        for (int ch = 0; ch < jmin (2, (int) reader->numChannels); ++ch)
+                            m = jmax (m, std::abs (range[ch].getStart()), std::abs (range[ch].getEnd()));
+                        out[i] = (uint8) jlimit (0, 255, roundToInt (std::sqrt (jmin (1.0f, m)) * 255.0f));
+                    }
+                    auto obj = new DynamicObject();
+                    obj->setProperty ("per_second", perSecond);
+                    obj->setProperty ("peaks", Base64::toBase64 (data.getData(), data.getSize()));
+                    peaks = var (obj);
+                }
+                else
+                {
+                    error = "Can't read " + f.getFullPathName();
+                }
+                MessageManager::callAsync ([done, error, peaks] { done (result (error, peaks)); });
+            }).detach();
+        })
+
         // Stem separation in its own window; the UI stays usable.
         .withNativeFunction ("separateStems", [this] (Args args, Completion done)
         {
@@ -809,11 +848,33 @@ void MainComponent::openStemsWindow (const File& source)
     stemsWindows.add (new StemsWindow (source, outDir, std::move (cb)));
 }
 
-String MainComponent::addStemsAsTracks (const var& stems)
+String MainComponent::addStemsAsTracks (const var& result)
 {
-    auto* obj = stems.getDynamicObject();
+    auto* obj = result["stems"].getDynamicObject();
     if (obj == nullptr)
         return "No stems to add";
+
+    auto& edit = song->getEdit();
+
+    // In an empty song, set the tempo to the one detected in the source so the bars line up
+    // with the music. The stems play untouched at that tempo; set_tempo switches them to
+    // stretching when the tempo changes (stretching at the original tempo would smear drums).
+    bool empty = true;
+    for (auto t : te::getAudioTracks (edit))
+        for (auto c : t->getClips())
+            if (auto mc = dynamic_cast<te::MidiClip*> (c))
+                empty = empty && mc->getSequence().getNumNotes() == 0;
+            else
+                empty = false;
+
+    const double detected = result.getProperty ("tempo_bpm", 0.0);
+    if (empty && detected >= 40.0 && detected <= 300.0)
+    {
+        auto tempo = new DynamicObject();
+        tempo->setProperty ("bpm", detected);
+        song->runTool ("set_tempo", var (tempo));
+    }
+    const double songBpm = edit.tempoSequence.getTempo (0)->getBpm();
 
     int added = 0;
     for (auto name : { "drums", "bass", "vocals", "other" })
@@ -822,11 +883,12 @@ String MainComponent::addStemsAsTracks (const var& stems)
         if (! f.existsAsFile())
             continue;
 
-        // Make the song long enough for the stem.
+        // Make the song long enough for the stem. A loop that is a whole number of bars (within
+        // a 16th) gets exactly that many, so looping playback has no silent gap at the end.
         te::AudioFile audio (*engine, f);
-        auto& edit = song->getEdit();
-        const double beats = edit.tempoSequence.toBeats (te::TimePosition::fromSeconds (audio.getLength())).inBeats();
-        const int bars = (int) std::ceil (beats / 4.0);
+        const double beats = audio.getLength() * songBpm / 60.0;
+        const int bars = std::abs (beats / 4.0 - std::round (beats / 4.0)) < 0.0625 ? (int) std::round (beats / 4.0)
+                                                                                     : (int) std::ceil (beats / 4.0);
         if (bars > (int) song->getState (false)["bars"])
         {
             auto length = new DynamicObject();

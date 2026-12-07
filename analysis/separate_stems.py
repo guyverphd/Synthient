@@ -61,6 +61,12 @@ def main(argv=None) -> int:
         demucs_apply.apply_model = apply_with_progress
         emit({"status": "Separating (this takes about as long as the song on a fast PC)…"})
         res = analyze_track.separate_stems(a.path, a.out_dir, Timer())
+        try:  # the song's tempo, so Synthient can set its grid to match and stretch the stems with tempo changes
+            from daw_common import load_audio
+            y, sr = load_audio(a.path, sr=analyze_track.SR, mono=True)
+            res["tempo_bpm"] = round(float(analyze_track.detect_rhythm(y, sr)["tempo"]), 2)
+        except Exception:  # noqa: BLE001
+            log(traceback.format_exc())
         emit({"status": "Done", **res})
         return 0
     except analyze_track.StemsUnavailable as e:

@@ -600,6 +600,7 @@ juce::var Song::runTool (const juce::String& name, const juce::var& input)
         { "move_clip",         &Song::toolMoveClip },
         { "resize_clip",       &Song::toolResizeClip },
         { "delete_clip",       &Song::toolDeleteClip },
+        { "split_clip",        &Song::toolSplitClip },
     };
 
     auto it = mutating.find (name);
@@ -770,6 +771,21 @@ juce::var Song::toolSetTempo (const juce::var& input)
 
     if (bpm < 40.0 || bpm > 300.0)
         return fail ("bpm must be between 40 and 300");
+
+    // Audio clips from before tempo follow existed: make them stretch from the current tempo.
+    // An unlooped clip that starts at the file's beginning is refit to the whole file, which
+    // repairs ends that earlier tempo changes cut short or padded with silence.
+    const double currentBpm = edit->tempoSequence.getTempo (0)->getBpm();
+    for (auto t : getTracks())
+        for (auto c : t->getClips())
+            if (auto w = dynamic_cast<te::WaveAudioClip*> (c); w != nullptr && ! w->getAutoTempo())
+            {
+                const double s = w->getStartBeat().inBeats(), off = w->getOffsetInBeats().inBeats();
+                const bool refit = ! w->isLooping() && std::abs (off) < 1.0e-6 && ! w->state.hasProperty ("synthientPlaced");
+                followTempo (*w, currentBpm);
+                if (refit)
+                    placeAudio (*w, s, s + audioSourceBeats (*w), 0.0);
+            }
 
     auto clips = captureClipBeats();
     auto automation = captureAutomationBeats();

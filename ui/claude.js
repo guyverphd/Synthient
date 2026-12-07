@@ -55,8 +55,9 @@ Mixing and arrangement:
 - Master bus: add_effect / get_device_params / set_device_params / remove_effect with track -1 (e.g. EQ, Compressor as glue/limiter). Check loudness with render_and_analyze.
 - Buses: add_bus creates a return track (e.g. a shared Reverb at 100% wet); set_send feeds any track into it (level_db; <= -60 removes).
 - Sidechain: sidechain_duck puts a compressor on a track keyed from another (classic bass/pads ducking under the kick). set_sidechain wires any sidechain-capable device manually.
+- Stems and audio clips: split_clip breaks one into pieces; move_clip / resize_clip / delete_clip with audio=true (indices from audioClips) move, trim and delete them; copy_bars and clear_bars include audio. Audio clips stretch with set_tempo.
 - Audio: add_audio_clip places a wav/aif/etc. on a track at a beat (source_bpm + loop to tempo-sync loops). Put audio on a track whose instrument is "None".
-- Song structure: set_sections labels bar ranges (Intro, Verse, Drop...). copy_bars duplicates bars (optionally transposed, on chosen tracks) to build an arrangement; clear_bars empties a range. Extend the song with set_song_length first.
+- Song structure: set_sections labels bar ranges (Intro, Verse, Drop...). copy_bars duplicates bars, notes and audio (optionally transposed, on chosen tracks) to build an arrangement; clear_bars empties a range. Extend the song with set_song_length first.
 - Feel: groove quantizes, swings (swing 0..1 on 8ths or 16ths) and humanizes timing/velocity. transpose shifts notes.
 - Key: set_key records the song key/scale; the piano roll highlights it. Stay in key unless asked.
 - Variations: to offer options, write each alternative as a take with save_take (notes + activate) on the same track, named e.g. "A - straight", "B - syncopated". The user switches takes from the track header; use_take switches too.
@@ -357,18 +358,23 @@ export const TOOLS = [
   },
   {
     name: "move_clip",
-    description: "Move a MIDI clip (index from clips in get_song) so it starts at dest_bar, with its notes. copy=true duplicates it there instead.",
-    input_schema: obj({ track: trackProp, clip: { type: "integer" }, dest_bar: { type: "integer" }, copy: { type: "boolean" } }, ["track", "clip", "dest_bar"]),
+    description: "Move a MIDI clip (index from clips in get_song) so it starts at dest_bar, with its notes. copy=true duplicates it there instead. audio=true moves an audio clip (index from audioClips).",
+    input_schema: obj({ track: trackProp, clip: { type: "integer" }, dest_bar: { type: "integer" }, copy: { type: "boolean" }, audio: { type: "boolean", description: "true when clip is an index from audioClips (audio) instead of clips (MIDI)" } }, ["track", "clip", "dest_bar"]),
   },
   {
     name: "resize_clip",
-    description: "Change a MIDI clip's start and/or end bar (notes keep their song position; notes outside the new range stop playing).",
-    input_schema: obj({ track: trackProp, clip: { type: "integer" }, start_bar: { type: "integer" }, end_bar: { type: "integer" } }, ["track", "clip"]),
+    description: "Change a MIDI clip's start and/or end bar (notes keep their song position; notes outside the new range stop playing). audio=true trims an audio clip (the audio stays in place); audio clips also take start_beat/end_beat to trim inside a bar.",
+    input_schema: obj({ track: trackProp, clip: { type: "integer" }, start_bar: { type: "integer" }, end_bar: { type: "integer" }, start_beat: { type: "number" }, end_beat: { type: "number" }, audio: { type: "boolean", description: "true when clip is an index from audioClips (audio) instead of clips (MIDI)" } }, ["track", "clip"]),
+  },
+  {
+    name: "split_clip",
+    description: "Split (break apart) an audio clip, e.g. a stem, into pieces: at_beats lists song beats to cut at, or every_bars cuts it into pieces of that many bars. The audio stays in place; each piece can then be moved, copied, trimmed or deleted with audio=true. Returns the pieces' audioClips indices.",
+    input_schema: obj({ track: trackProp, clip: { type: "integer" }, at_beats: { type: "array", items: { type: "number" } }, every_bars: { type: "number" } }, ["track", "clip"]),
   },
   {
     name: "delete_clip",
-    description: "Delete a MIDI clip and its notes.",
-    input_schema: obj({ track: trackProp, clip: { type: "integer" } }, ["track", "clip"]),
+    description: "Delete a MIDI clip and its notes (audio=true: an audio clip).",
+    input_schema: obj({ track: trackProp, clip: { type: "integer" }, audio: { type: "boolean", description: "true when clip is an index from audioClips (audio) instead of clips (MIDI)" } }, ["track", "clip"]),
   },
   {
     name: "add_bus",
@@ -392,7 +398,7 @@ export const TOOLS = [
   },
   {
     name: "add_audio_clip",
-    description: "Place an audio file on a track. With source_bpm the clip follows the song tempo; loop=true repeats it to fill length_beats.",
+    description: "Place an audio file on a track. With source_bpm (the file's tempo) the clip stretches with song tempo changes; loop=true repeats it to fill length_beats. Clips placed without source_bpm start following the tempo from the next set_tempo.",
     input_schema: obj(
       {
         track: trackProp,
@@ -420,7 +426,7 @@ export const TOOLS = [
   },
   {
     name: "copy_bars",
-    description: "Copy notes from bars [from_bar, to_bar) to start at dest_bar, on the given tracks (default all). Replaces notes in the destination unless merge=true. Optional transpose in semitones.",
+    description: "Copy notes and audio clips from bars [from_bar, to_bar) to start at dest_bar, on the given tracks (default all). Replaces what is in the destination unless merge=true. Optional transpose in semitones (notes only).",
     input_schema: obj(
       {
         from_bar: { type: "integer" },
@@ -435,7 +441,7 @@ export const TOOLS = [
   },
   {
     name: "clear_bars",
-    description: "Remove notes in bars [from_bar, to_bar) on the given tracks (default all).",
+    description: "Remove notes and cut audio clips in bars [from_bar, to_bar) on the given tracks (default all).",
     input_schema: obj({ from_bar: { type: "integer" }, to_bar: { type: "integer" }, tracks: { type: "array", items: { type: "integer" } } }, ["from_bar", "to_bar"]),
   },
   {

@@ -147,7 +147,7 @@ juce::String Song::checkLocks (const juce::String& tool, const juce::var& input)
     static const juce::StringArray soundAndStructure {
         "remove_track", "set_instrument", "add_effect", "remove_effect", "set_device_params", "load_sample", "load_sfz", "load_synth_patch", "set_program",
         "add_audio_clip", "remove_audio_clip", "set_sidechain", "sidechain_duck", "use_take",
-        "add_clip", "move_clip", "resize_clip", "delete_clip", "set_automation", "clear_automation", "fade"
+        "add_clip", "move_clip", "resize_clip", "delete_clip", "split_clip", "set_automation", "clear_automation", "fade"
     };
 
     if (! soundAndStructure.contains (tool) || ! input.hasProperty ("track"))
@@ -169,9 +169,11 @@ juce::String Song::checkLocks (const juce::String& tool, const juce::var& input)
         return "Track \"" + track->getName() + "\" has locked bars. Unlock them before deleting the track.";
 
     // Clip moves/resizes/deletes may not disturb locked bars.
-    if (tool == "move_clip" || tool == "resize_clip" || tool == "delete_clip")
+    if (tool == "move_clip" || tool == "resize_clip" || tool == "delete_clip" || tool == "split_clip")
     {
-        if (auto clip = getMidiClips (*track)[(int) input["clip"]])
+        te::Clip* clip = ((bool) input.getProperty ("audio", false) || tool == "split_clip") ? (te::Clip*) getAudioClip (*track, (int) input["clip"])
+                                                                   : (te::Clip*) getMidiClips (*track)[(int) input["clip"]];
+        if (clip != nullptr)
         {
             const double from = clip->getStartBeat().inBeats(), to = clip->getEndBeat().inBeats();
             if (rangeTouchesLock (*track, from, to))
@@ -179,8 +181,10 @@ juce::String Song::checkLocks (const juce::String& tool, const juce::var& input)
 
             if (tool == "resize_clip")
             {
-                const double newFrom = input.hasProperty ("start_bar") ? ((int) input["start_bar"] - 1) * (double) beatsPerBar : from;
-                const double newTo = input.hasProperty ("end_bar") ? ((int) input["end_bar"] - 1) * (double) beatsPerBar : to;
+                const double newFrom = input.hasProperty ("start_beat") ? (double) input["start_beat"]
+                                     : input.hasProperty ("start_bar") ? ((int) input["start_bar"] - 1) * (double) beatsPerBar : from;
+                const double newTo = input.hasProperty ("end_beat") ? (double) input["end_beat"]
+                                   : input.hasProperty ("end_bar") ? ((int) input["end_bar"] - 1) * (double) beatsPerBar : to;
                 if (rangeTouchesLock (*track, newFrom, newTo))
                     return "The new clip range contains locked bars.";
             }

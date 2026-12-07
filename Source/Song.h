@@ -145,6 +145,15 @@ private:
     te::AuxReturnPlugin* getAuxReturn (te::AudioTrack&);
     juce::var describeSends (te::AudioTrack&);
     juce::var describeAudioClips (te::AudioTrack&);
+    double audioSourceBeats (te::WaveAudioClip&);            // the file's length in song beats
+    void followTempo (te::WaveAudioClip&, double sourceBpm); // stretch with song tempo changes
+    te::WaveAudioClip* getAudioClip (te::AudioTrack&, int index);   // index into audioClips (getClips)
+    void placeAudio (te::Clip&, double fromBeat, double toBeat, double offsetBeats);
+    int clearAudio (te::AudioTrack&, double fromBeat, double toBeat);
+    int copyAudio (te::AudioTrack&, double srcStart, double srcEnd, double shift, bool merge);
+    juce::var moveAudioClip (te::AudioTrack&, const juce::var&);
+    juce::var resizeAudioClip (te::AudioTrack&, const juce::var&);
+    juce::var toolSplitClip (const juce::var&);
     juce::var describeTakes (te::AudioTrack&);
     juce::var describeSamplerSounds (te::AudioTrack&);
     juce::var getSections();

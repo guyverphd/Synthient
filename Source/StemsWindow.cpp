@@ -42,7 +42,7 @@ public:
         openFolder.onClick = [this] { folder.startAsProcess(); };
         addTracks.onClick = [this]
         {
-            auto error = window.callbacks.addAsTracks ? window.callbacks.addAsTracks (stems) : juce::String();
+            auto error = window.callbacks.addAsTracks ? window.callbacks.addAsTracks (result) : juce::String();
             status.setText (error.isEmpty() ? "Added the stems as new tracks." : error, juce::dontSendNotification);
             addTracks.setEnabled (error.isNotEmpty());
         };
@@ -96,9 +96,9 @@ public:
         }
 
         progress = 1.0;
-        stems = json["stems"];
+        result = json;
         status.setText ("Done. Stems saved to " + folder.getFullPathName(), juce::dontSendNotification);
-        hint.setText ("Add them as tracks (they start at bar 1 and keep their own tempo), or open the folder.", juce::dontSendNotification);
+        hint.setText ("Add them as tracks (they start at bar 1 and follow tempo changes), or open the folder.", juce::dontSendNotification);
         addTracks.setVisible (true);
         openFolder.setVisible (true);
 
@@ -111,7 +111,7 @@ public:
 private:
     StemsWindow& window;
     juce::File folder;
-    juce::var stems;
+    juce::var result; // the sidecar's final JSON: stems and tempo_bpm
     double progress = -1.0; // indeterminate until the first chunk finishes
     juce::Label title, status, hint;
     juce::ProgressBar bar { progress };

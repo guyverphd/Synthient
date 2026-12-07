@@ -289,6 +289,10 @@ juce::var Song::toolMoveClip (const juce::var& input)
     if (track == nullptr)
         return fail ("No such track");
 
+    // audio=true: the clip index is from audioClips in get_song.
+    if ((bool) input.getProperty ("audio", false))
+        return moveAudioClip (*track, input);
+
     auto clips = getMidiClips (*track);
     auto clip = clips[(int) input["clip"]];
     if (clip == nullptr)
@@ -325,6 +329,10 @@ juce::var Song::toolResizeClip (const juce::var& input)
     if (track == nullptr)
         return fail ("No such track");
 
+    // audio=true: the clip index is from audioClips in get_song.
+    if ((bool) input.getProperty ("audio", false))
+        return resizeAudioClip (*track, input);
+
     auto clips = getMidiClips (*track);
     auto clip = clips[(int) input["clip"]];
     if (clip == nullptr)
@@ -359,6 +367,16 @@ juce::var Song::toolDeleteClip (const juce::var& input)
     auto track = getTrack (input);
     if (track == nullptr)
         return fail ("No such track");
+
+    // audio=true: the clip index is from audioClips in get_song.
+    if ((bool) input.getProperty ("audio", false))
+    {
+        auto audio = getAudioClip (*track, (int) input["clip"]);
+        if (audio == nullptr)
+            return fail ("No audio clip at that index (see audioClips in get_song)");
+        audio->removeFromParent();
+        return ok();
+    }
 
     auto clip = getMidiClips (*track)[(int) input["clip"]];
     if (clip == nullptr)

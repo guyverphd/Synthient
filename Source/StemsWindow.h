@@ -10,7 +10,7 @@ class StemsWindow  : public juce::DocumentWindow
 public:
     struct Callbacks
     {
-        std::function<juce::String (const juce::var& stems)> addAsTracks; // returns an error or empty
+        std::function<juce::String (const juce::var& stems)> addAsTracks; // gets {stems, tempo_bpm}; returns an error or empty
         std::function<void (const juce::var& stems)> finished;            // success only
         std::function<void (StemsWindow&)> closed;                        // owner deletes the window
     };
